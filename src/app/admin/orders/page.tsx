@@ -11,6 +11,7 @@ import { supabase } from "@/lib/supabase";
 import type { Order, OrderStatus, Product, PaymentMethod, PaymentStatus } from "@/types";
 import { variantLabel, itemSummary, itemSummaryWithCombo, comboLabel } from "@/lib/order-item";
 import { codCharge } from "@/lib/pricing";
+import { b2bGstTotal, productGstPercent, productB2bRate, B2B_DEFAULT_GST_PERCENT } from "@/lib/b2b";
 import { Loader2, ChevronDown, ChevronUp, Trash2, CreditCard, Package, Plus, Search, X, Minus, Pencil, Printer, FileText, Tag, CheckSquare, Download, Check, ExternalLink, Truck, Ban } from "lucide-react";
 import { printOrder, printOrders, setInvoiceBusiness, setInvoiceHsnCodes, setInvoiceGstRates } from "@/lib/print-order";
 import { getSettings } from "@/lib/services/settings";
@@ -321,6 +322,8 @@ interface OrderLineItem {
   unitPrice: number;
   cataloguePrice: number;
   discountPercent: number;
+  /** GST percent, used on B2B orders where GST is added on top. */
+  gstPercent: number;
 }
 
 interface CustomerLookupOrder {
@@ -341,6 +344,9 @@ function CreateOrderModal({ onClose, onCreated }: { onClose: () => void; onCreat
   const [city, setCity] = useState("");
   const [state, setState] = useState("");
   const [pincode, setPincode] = useState("");
+  // B2B (trade) order: rates are before GST and GST is added on top.
+  const [isB2b, setIsB2b] = useState(false);
+  const [buyerGstin, setBuyerGstin] = useState("");
   const [notes, setNotes] = useState("");
   const [status, setStatus] = useState<OrderStatus>("confirmed");
   const [paymentStatus, setPaymentStatus] = useState<PaymentStatus>("cod");
@@ -403,9 +409,10 @@ function CreateOrderModal({ onClose, onCreated }: { onClose: () => void; onCreat
       setLineItems([...lineItems, {
         product,
         quantity: 1,
-        unitPrice: Number(product.price),
-        cataloguePrice: Number(product.price),
+        unitPrice: isB2b ? productB2bRate(product) : Number(product.price),
+        cataloguePrice: isB2b ? productB2bRate(product) : Number(product.price),
         discountPercent: 0,
+        gstPercent: productGstPercent(product),
       }]);
     }
     setSearchQuery("");
@@ -463,6 +470,7 @@ function CreateOrderModal({ onClose, onCreated }: { onClose: () => void; onCreat
       unitPrice: finalPrice,
       cataloguePrice: price,
       discountPercent,
+      gstPercent: B2B_DEFAULT_GST_PERCENT,
     }]);
     resetCustomItemForm();
   };
@@ -501,12 +509,28 @@ function CreateOrderModal({ onClose, onCreated }: { onClose: () => void; onCreat
       : item));
   };
 
+  // Switching order type converts the rates between GST-inclusive (retail)
+  // and before-GST (B2B).
+  const changeOrderType = (b2b: boolean) => {
+    if (b2b === isB2b) return;
+    const r2 = (n: number) => Math.round(n * 100) / 100;
+    const convert = (n: number, g: number) => r2(b2b ? n / (1 + g / 100) : n * (1 + g / 100));
+    setLineItems((items) => items.map((li) => ({
+      ...li,
+      unitPrice: convert(li.unitPrice, li.gstPercent),
+      cataloguePrice: convert(li.cataloguePrice, li.gstPercent),
+    })));
+    setIsB2b(b2b);
+    if (b2b) handlePaymentMethodChange("online");
+  };
+
   const subtotal = lineItems.reduce((sum, li) => sum + li.unitPrice * li.quantity, 0);
-  const isCodCreate = paymentMethod === "cod";
+  const gstAmount = isB2b ? b2bGstTotal(lineItems.map((li) => ({ amount: li.unitPrice * li.quantity, gstPercent: li.gstPercent }))) : 0;
+  const isCodCreate = paymentMethod === "cod" && !isB2b;
   const shippingAmount = shipping === "" ? 0 : shipping;
   const autoCod = codCharge(subtotal + shippingAmount);
   const codCharges = isCodCreate ? (codOverride === "" ? autoCod : codOverride) : 0;
-  const total = subtotal + shippingAmount + codCharges;
+  const total = subtotal + gstAmount + shippingAmount + codCharges;
   const advanceAmount = isCodCreate ? Math.min(advancePaid === "" ? 0 : advancePaid, total) : 0;
 
   const handlePaymentMethodChange = (method: PaymentMethod) => {
@@ -564,6 +588,10 @@ function CreateOrderModal({ onClose, onCreated }: { onClose: () => void; onCreat
       toast.error("Add at least one product");
       return;
     }
+    if (isB2b && buyerGstin.trim() && !/^[0-9]{2}[A-Z0-9]{13}$/i.test(buyerGstin.trim())) {
+      toast.error("Buyer GSTIN should be 15 characters");
+      return;
+    }
 
     setSubmitting(true);
     try {
@@ -581,6 +609,7 @@ function CreateOrderModal({ onClose, onCreated }: { onClose: () => void; onCreat
         discount_percent: li.discountPercent > 0 ? li.discountPercent : null,
         quantity: li.quantity,
         subtotal: li.unitPrice * li.quantity,
+        ...(isB2b ? { gst_rate: li.gstPercent } : {}),
       }));
 
       const { error } = await supabase.from("orders").insert({
@@ -597,6 +626,9 @@ function CreateOrderModal({ onClose, onCreated }: { onClose: () => void; onCreat
         shipping: shippingAmount,
         cod_charges: codCharges,
         advance_paid: advanceAmount,
+        is_b2b: isB2b,
+        buyer_gstin: isB2b ? buyerGstin.trim().toUpperCase() || null : null,
+        gst_amount: gstAmount,
         total,
         status,
         payment_status: paymentStatus,
@@ -633,13 +665,33 @@ function CreateOrderModal({ onClose, onCreated }: { onClose: () => void; onCreat
         </div>
 
         <div className="px-6 py-4 space-y-5 max-h-[70vh] overflow-y-auto">
+          {/* Order type */}
+          <div>
+            <h3 className="text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">Order Type</h3>
+            <div className="inline-flex rounded-lg border border-gray-200 dark:border-gray-600 p-0.5">
+              {([["Retail", false], ["B2B", true]] as const).map(([label, value]) => (
+                <button
+                  key={label}
+                  type="button"
+                  onClick={() => changeOrderType(value)}
+                  className={`px-4 py-1.5 rounded-md text-sm font-medium transition-colors ${isB2b === value ? "bg-coral text-white" : "text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700"}`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {isB2b && (
+              <p className="mt-2 text-xs text-gray-500 dark:text-gray-400">Rates are before GST. GST is added on top, and the courier charge is billed separately.</p>
+            )}
+          </div>
+
           {/* Customer Details */}
           <div>
-            <h3 className="text-sm font-semibold text-gray-700 dark:text-gray-300 mb-3">Customer Details</h3>
+            <h3 className="text-sm font-semibold text-gray-700 dark:text-gray-300 mb-3">{isB2b ? "Buyer Details" : "Customer Details"}</h3>
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className={labelCls}>Name *</label>
-                <input className={inputCls} value={name} onChange={(e) => setName(e.target.value)} placeholder="Customer name" />
+                <label className={labelCls}>{isB2b ? "Business name *" : "Name *"}</label>
+                <input className={inputCls} value={name} onChange={(e) => setName(e.target.value)} placeholder={isB2b ? "Business name" : "Customer name"} />
               </div>
               <div>
                 <label className={labelCls}>Phone *</label>
@@ -676,6 +728,12 @@ function CreateOrderModal({ onClose, onCreated }: { onClose: () => void; onCreat
                 <label className={labelCls}>Pincode *</label>
                 <input className={inputCls} value={pincode} onChange={(e) => setPincode(e.target.value)} placeholder="6-digit pincode" />
               </div>
+              {isB2b && (
+                <div>
+                  <label className={labelCls}>Buyer GSTIN</label>
+                  <input className={`${inputCls} font-mono uppercase`} value={buyerGstin} maxLength={15} onChange={(e) => setBuyerGstin(e.target.value.toUpperCase())} placeholder="15-character GSTIN" />
+                </div>
+              )}
             </div>
           </div>
 
@@ -886,7 +944,7 @@ function CreateOrderModal({ onClose, onCreated }: { onClose: () => void; onCreat
             <h3 className="text-sm font-semibold text-gray-700 dark:text-gray-300 mb-3">Shipping & Total</h3>
             <div className={`grid ${isCodCreate ? 'grid-cols-2' : 'grid-cols-1'} gap-3`}>
               <div>
-                <label className={labelCls}>Shipping Cost</label>
+                <label className={labelCls}>{isB2b ? "Courier Charge" : "Shipping Cost"}</label>
                 <input
                   type="number"
                   className={inputCls}
@@ -903,8 +961,9 @@ function CreateOrderModal({ onClose, onCreated }: { onClose: () => void; onCreat
               )}
             </div>
             <div className="mt-3 text-sm space-y-1">
-              <div className="flex justify-between text-gray-500 dark:text-gray-400"><span>Subtotal</span><span>₹{subtotal.toLocaleString()}</span></div>
-              <div className="flex justify-between text-gray-500 dark:text-gray-400"><span>Shipping</span><span>₹{shippingAmount.toLocaleString()}</span></div>
+              <div className="flex justify-between text-gray-500 dark:text-gray-400"><span>{isB2b ? "Taxable amount" : "Subtotal"}</span><span>₹{subtotal.toLocaleString()}</span></div>
+              {isB2b && <div className="flex justify-between text-gray-500 dark:text-gray-400"><span>GST (added)</span><span>₹{gstAmount.toLocaleString()}</span></div>}
+              <div className="flex justify-between text-gray-500 dark:text-gray-400"><span>{isB2b ? "Courier charge (separate)" : "Shipping"}</span><span>₹{shippingAmount.toLocaleString()}</span></div>
               {isCodCreate && (
                 <div className="flex justify-between items-center gap-2 text-gray-500 dark:text-gray-400">
                   <span>COD Charges</span>
@@ -1012,6 +1071,8 @@ interface EditLineItem {
   catalogue_price: number;
   discount_percent: number;
   quantity: number;
+  /** GST percent, used on B2B orders where GST is added on top. */
+  gst_rate: number;
 }
 
 function EditOrderModal({ order, onClose, onUpdated }: { order: Order; onClose: () => void; onUpdated: () => void }) {
@@ -1022,6 +1083,8 @@ function EditOrderModal({ order, onClose, onUpdated }: { order: Order; onClose: 
   const [city, setCity] = useState(order.customer_city);
   const [state, setState] = useState(order.customer_state);
   const [pincode, setPincode] = useState(order.customer_pincode);
+  const isB2b = !!order.is_b2b;
+  const [buyerGstin, setBuyerGstin] = useState(order.buyer_gstin || "");
   const [status, setStatus] = useState<OrderStatus>(order.status);
   const [paymentStatus, setPaymentStatus] = useState<PaymentStatus>(order.payment_status);
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>(order.payment_method);
@@ -1059,6 +1122,7 @@ function EditOrderModal({ order, onClose, onUpdated }: { order: Order; onClose: 
           ? storedDiscount
           : Number(derivedDiscount.toFixed(2)),
         quantity: item.quantity,
+        gst_rate: item.gst_rate != null ? Number(item.gst_rate) : B2B_DEFAULT_GST_PERCENT,
       };
     })
   );
@@ -1104,10 +1168,11 @@ function EditOrderModal({ order, onClose, onUpdated }: { order: Order; onClose: 
         product_id: product.id,
         product_name: product.name,
         product_image: product.image_url,
-        price: product.price,
-        catalogue_price: product.price,
+        price: isB2b ? productB2bRate(product) : product.price,
+        catalogue_price: isB2b ? productB2bRate(product) : product.price,
         discount_percent: 0,
         quantity: 1,
+        gst_rate: productGstPercent(product),
       }]);
     }
     setSearchQuery("");
@@ -1152,11 +1217,12 @@ function EditOrderModal({ order, onClose, onUpdated }: { order: Order; onClose: 
   };
 
   const subtotal = lineItems.reduce((sum, li) => sum + li.price * li.quantity, 0);
-  const isCodEdit = paymentMethod === "cod";
+  const gstAmount = isB2b ? b2bGstTotal(lineItems.map((li) => ({ amount: li.price * li.quantity, gstPercent: li.gst_rate }))) : 0;
+  const isCodEdit = paymentMethod === "cod" && !isB2b;
   const shippingAmount = shipping === "" ? 0 : shipping;
   const autoCod = codCharge(subtotal + shippingAmount);
   const codCharges = isCodEdit ? (codOverride === "" ? autoCod : codOverride) : 0;
-  const total = subtotal + shippingAmount + codCharges;
+  const total = subtotal + gstAmount + shippingAmount + codCharges;
   const advanceAmount = isCodEdit ? Math.min(advancePaid === "" ? 0 : advancePaid, total) : 0;
 
   const handleSubmit = async () => {
@@ -1181,6 +1247,7 @@ function EditOrderModal({ order, onClose, onUpdated }: { order: Order; onClose: 
         discount_percent: li.discount_percent > 0 ? li.discount_percent : null,
         quantity: li.quantity,
         subtotal: li.price * li.quantity,
+        ...(isB2b ? { gst_rate: li.gst_rate } : {}),
       }));
 
       await updateOrder(order.id, {
@@ -1196,6 +1263,7 @@ function EditOrderModal({ order, onClose, onUpdated }: { order: Order; onClose: 
         shipping: shippingAmount,
         cod_charges: codCharges,
         advance_paid: advanceAmount,
+        ...(isB2b ? { buyer_gstin: buyerGstin.trim().toUpperCase() || null, gst_amount: gstAmount } : {}),
         total,
         status,
         payment_status: paymentStatus,
@@ -1231,7 +1299,7 @@ function EditOrderModal({ order, onClose, onUpdated }: { order: Order; onClose: 
         <div className="px-6 py-4 space-y-5 max-h-[70vh] overflow-y-auto">
           {/* Customer Details */}
           <div>
-            <h3 className="text-sm font-semibold text-gray-700 dark:text-gray-300 mb-3">Customer Details</h3>
+            <h3 className="text-sm font-semibold text-gray-700 dark:text-gray-300 mb-3">{isB2b ? "Buyer Details (B2B order)" : "Customer Details"}</h3>
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className={labelCls}>Name *</label>
@@ -1261,6 +1329,12 @@ function EditOrderModal({ order, onClose, onUpdated }: { order: Order; onClose: 
                 <label className={labelCls}>Pincode *</label>
                 <input className={inputCls} value={pincode} onChange={(e) => setPincode(e.target.value)} />
               </div>
+              {isB2b && (
+                <div>
+                  <label className={labelCls}>Buyer GSTIN</label>
+                  <input className={`${inputCls} font-mono uppercase`} value={buyerGstin} maxLength={15} onChange={(e) => setBuyerGstin(e.target.value.toUpperCase())} placeholder="15-character GSTIN" />
+                </div>
+              )}
             </div>
           </div>
 
@@ -1318,6 +1392,7 @@ function EditOrderModal({ order, onClose, onUpdated }: { order: Order; onClose: 
                         catalogue_price: price,
                         discount_percent: 0,
                         quantity: 1,
+                        gst_rate: B2B_DEFAULT_GST_PERCENT,
                       }]);
                       setSearchQuery("");
                       setSearchResults([]);
@@ -1438,8 +1513,9 @@ function EditOrderModal({ order, onClose, onUpdated }: { order: Order; onClose: 
               )}
             </div>
             <div className="mt-3 text-sm space-y-1">
-              <div className="flex justify-between text-gray-500 dark:text-gray-400"><span>Subtotal</span><span>₹{subtotal.toLocaleString()}</span></div>
-              <div className="flex justify-between text-gray-500 dark:text-gray-400"><span>Shipping</span><span>₹{shippingAmount.toLocaleString()}</span></div>
+              <div className="flex justify-between text-gray-500 dark:text-gray-400"><span>{isB2b ? "Taxable amount" : "Subtotal"}</span><span>₹{subtotal.toLocaleString()}</span></div>
+              {isB2b && <div className="flex justify-between text-gray-500 dark:text-gray-400"><span>GST (added)</span><span>₹{gstAmount.toLocaleString()}</span></div>}
+              <div className="flex justify-between text-gray-500 dark:text-gray-400"><span>{isB2b ? "Courier charge (separate)" : "Shipping"}</span><span>₹{shippingAmount.toLocaleString()}</span></div>
               {isCodEdit && (
                 <div className="flex justify-between items-center gap-2 text-gray-500 dark:text-gray-400">
                   <span>COD Charges</span>
@@ -2475,7 +2551,8 @@ export default function AdminOrdersPage() {
                             </div>
                           ))}
                           <div className="border-t border-gray-200 dark:border-gray-600 pt-2 space-y-1 text-sm">
-                            <div className="flex justify-between text-gray-500 dark:text-gray-400"><span>Subtotal</span><span>₹{Number(order.subtotal).toLocaleString()}</span></div>
+                            <div className="flex justify-between text-gray-500 dark:text-gray-400"><span>{order.is_b2b ? "Taxable amount" : "Subtotal"}</span><span>₹{Number(order.subtotal).toLocaleString()}</span></div>
+                            {order.is_b2b && <div className="flex justify-between text-gray-500 dark:text-gray-400"><span>GST (B2B{order.buyer_gstin ? ` · ${order.buyer_gstin}` : ""})</span><span>₹{Number(order.gst_amount || 0).toLocaleString()}</span></div>}
                             {Number(order.shipping) > 0 && <div className="flex justify-between text-gray-500 dark:text-gray-400"><span>Shipping</span><span>₹{Number(order.shipping).toLocaleString()}</span></div>}
                             {Number(order.cod_charges) > 0 && <div className="flex justify-between text-gray-500 dark:text-gray-400"><span>COD Charges</span><span>₹{Number(order.cod_charges).toLocaleString()}</span></div>}
                             <div className="flex justify-between font-bold text-gray-900 dark:text-white"><span>Total</span><span>₹{Number(order.total).toLocaleString()}</span></div>

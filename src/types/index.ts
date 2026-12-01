@@ -159,6 +159,10 @@ export interface OrderItem {
   size?: string | null;
   /** Present when this line was bought as part of a combo. */
   combo?: ComboLineMeta;
+  /** B2B orders: GST percent added on top of the (pre-GST) price. */
+  gst_rate?: number | null;
+  /** B2B orders: HSN code for this line. */
+  hsn_code?: string | null;
 }
 
 export type OrderStatus = 'pending' | 'confirmed' | 'billed' | 'shipped' | 'delivered' | 'cancelled';
@@ -199,6 +203,12 @@ export interface Order {
   amount_received: number | null;
   /** Taken up front on a COD order; the courier collects total - advance_paid. */
   advance_paid?: number | null;
+  /** B2B (trade) order: prices are before GST and gst_amount is added on top. */
+  is_b2b?: boolean | null;
+  /** Buyer's GSTIN on a B2B order. */
+  buyer_gstin?: string | null;
+  /** GST added on top on a B2B order; 0 for retail. */
+  gst_amount?: number | null;
   settlement_date: string | null;
   is_billed: boolean;
   billed_at: string | null;
@@ -277,6 +287,8 @@ export interface SiteSettings {
   registered_address?: string | null;
   /** HSN used on invoices for products without their own. */
   default_hsn?: string | null;
+  /** Bank details printed on B2B invoices. */
+  bank_details?: string | null;
   announcement_text: string | null;
   cod_enabled: boolean;
   /** Missing until the payment-gateway migration runs; treat as Razorpay. */

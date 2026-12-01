@@ -39,6 +39,7 @@ export default function AdminSettingsPage() {
   const [gstin, setGstin] = useState("");
   const [registeredAddress, setRegisteredAddress] = useState("");
   const [defaultHsn, setDefaultHsn] = useState("");
+  const [bankDetails, setBankDetails] = useState("");
   const [announcement, setAnnouncement] = useState("");
   const [codEnabled, setCodEnabled] = useState(true);
   const [gateway, setGateway] = useState<PaymentGateway>("razorpay");
@@ -80,6 +81,7 @@ export default function AdminSettingsPage() {
       setGstin(settings.gstin || "");
       setRegisteredAddress(settings.registered_address || "");
       setDefaultHsn(settings.default_hsn || "");
+      setBankDetails(settings.bank_details || "");
       setAnnouncement(settings.announcement_text || "");
       setCodEnabled(settings.cod_enabled ?? true);
       setGateway(settings.payment_gateway === "easebuzz" ? "easebuzz" : "razorpay");
@@ -182,9 +184,10 @@ export default function AdminSettingsPage() {
   const hasCancellationColumn = !!settings && "cancellation_policy" in settings;
   const hasBusinessColumns = !!settings && "gstin" in settings;
   const hasHsnColumn = !!settings && "default_hsn" in settings;
+  const hasBankColumn = !!settings && "bank_details" in settings;
 
   const showInvoicePreview = (state: "Kerala" | "Karnataka") => {
-    setInvoiceBusiness({ legal_name: legalName, gstin, registered_address: registeredAddress, default_hsn: defaultHsn });
+    setInvoiceBusiness({ legal_name: legalName, gstin, registered_address: registeredAddress, default_hsn: defaultHsn, bank_details: bankDetails });
     previewInvoice(state);
   };
 
@@ -202,6 +205,7 @@ export default function AdminSettingsPage() {
         return_policy: returnPolicy,
         ...(hasCancellationColumn ? { cancellation_policy: cancellationPolicy } : {}),
         ...(hasHsnColumn ? { default_hsn: defaultHsn.trim() } : {}),
+        ...(hasBankColumn ? { bank_details: bankDetails.trim() } : {}),
         ...(hasBusinessColumns
           ? { legal_name: legalName.trim(), gstin: gstin.trim().toUpperCase(), registered_address: registeredAddress.trim() }
           : {}),
@@ -600,6 +604,11 @@ export default function AdminSettingsPage() {
               <p className="text-xs text-gray-400 dark:text-gray-500 mt-1">
                 Printed on invoices for products that don&apos;t have their own HSN code. Prices are taken as inclusive of 5% GST.
               </p>
+            </div>
+            <div>
+              <label className={labelClass}>Bank details (B2B invoices)</label>
+              <textarea rows={4} value={bankDetails} onChange={(e) => setBankDetails(e.target.value)} disabled={!hasBankColumn} className={`${inputClass} resize-y font-mono text-sm disabled:opacity-60`} placeholder={"Bank :\nBranch :\nBank IFSC :\nAccount No:"} />
+              <p className="text-xs text-gray-400 dark:text-gray-500 mt-1">Printed at the bottom of B2B invoices.</p>
             </div>
             <div>
               <label className={labelClass}>Invoice preview</label>

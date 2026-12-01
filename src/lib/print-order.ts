@@ -1,5 +1,6 @@
 import type { Order } from '@/types';
 import { variantLabel, comboLabel } from "./order-item";
+import { b2bGstByRate, B2B_DEFAULT_GST_PERCENT } from "./b2b";
 
 const STORE = {
   name: 'KHADI VASTHRA',
@@ -10,15 +11,16 @@ const STORE = {
 };
 
 /** Legal name, GSTIN and HSN codes from Admin; set by the orders page. */
-let business: { legalName: string; gstin: string; address: string; defaultHsn: string } = { legalName: '', gstin: '', address: '', defaultHsn: '' };
+let business: { legalName: string; gstin: string; address: string; defaultHsn: string; bankDetails: string } = { legalName: '', gstin: '', address: '', defaultHsn: '', bankDetails: '' };
 let hsnByProduct: Record<string, string> = {};
 
-export function setInvoiceBusiness(details: { legal_name?: string | null; gstin?: string | null; registered_address?: string | null; default_hsn?: string | null } | null) {
+export function setInvoiceBusiness(details: { legal_name?: string | null; gstin?: string | null; registered_address?: string | null; default_hsn?: string | null; bank_details?: string | null } | null) {
   business = {
     legalName: details?.legal_name?.trim() || '',
     gstin: details?.gstin?.trim() || '',
     address: details?.registered_address?.trim() || '',
     defaultHsn: details?.default_hsn?.trim() || '',
+    bankDetails: details?.bank_details?.trim() || '',
   };
 }
 
@@ -69,7 +71,58 @@ function inr(n: number): string {
 
 // ─── TAX INVOICE (A4) ───────────────────────────────────────────────
 
+// Invoice styles, shared by single and bulk printing. Sized so an invoice
+// fits on one A4 page and is never split across two.
+const INVOICE_CSS = `
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { font-family: 'Segoe UI', Tahoma, sans-serif; color:#222; }
+  @page { size:A4; margin:10mm 12mm; }
+  @media print {
+    body { padding:0; }
+    .no-print { display:none !important; }
+    * { -webkit-print-color-adjust:exact !important; print-color-adjust:exact !important; color-adjust:exact !important; }
+    .logo-footer { display:flex !important; background:#000 !important; }
+    .logo-footer img { display:inline-block !important; visibility:visible !important; }
+  }
+  .invoice { max-width:720px; margin:0 auto; border:2px solid #222; break-inside:avoid; page-break-inside:avoid; }
+  .section { padding:10px 16px; border-bottom:2px solid #222; break-inside:avoid; page-break-inside:avoid; }
+  .section:last-child { border-bottom:none; }
+  .title-bar { background:#222; color:#fff; text-align:center; padding:7px 16px; font-size:16px; font-weight:700; letter-spacing:3px; }
+  .store-info { font-size:12px; line-height:1.45; }
+  .store-name { font-size:15px; font-weight:700; margin-bottom:1px; }
+  .two-col { display:flex; gap:20px; justify-content:space-between; }
+  .two-col > div { flex:1; min-width:0; }
+  .meta { font-size:12px; line-height:1.55; }
+  .meta b { font-weight:600; }
+  .label { font-size:10px; font-weight:700; letter-spacing:1.5px; color:#666; margin-bottom:4px; }
+  .bill-to { font-size:12px; line-height:1.45; }
+  .bill-to .name { font-size:13px; font-weight:700; }
+  table { width:100%; border-collapse:collapse; font-size:12px; }
+  thead tr { background:#f5f5f5; }
+  th { padding:6px 8px; text-align:left; font-weight:700; font-size:10px; text-transform:uppercase; letter-spacing:0.5px; border-bottom:2px solid #222; }
+  th.r { text-align:right; }
+  th.c { text-align:center; }
+  tr { break-inside:avoid; page-break-inside:avoid; }
+  .cell { padding:6px 8px; border-bottom:1px solid #ddd; vertical-align:top; }
+  .cell-num { width:30px; text-align:center; }
+  .variant { font-size:10px; font-weight:700; color:#E8657B; }
+  .cell-center { text-align:center; width:50px; }
+  .cell-right { text-align:right; width:85px; }
+  .totals { display:flex; flex-direction:column; gap:3px; font-size:12px; }
+  .totals .row { display:flex; gap:16px; justify-content:space-between; }
+  .totals .row.grand { border-top:2px solid #222; padding-top:5px; margin-top:3px; font-size:14px; font-weight:700; }
+  .gst-table td { padding:4px 8px; border-bottom:1px solid #eee; }
+  .gst-table td.r, .gst-table th.r { text-align:right; }
+  .gst-table tr.total td { font-weight:700; border-top:2px solid #222; border-bottom:none; }
+  .gst-note { font-size:10px; color:#666; margin-top:4px; line-height:1.4; }
+  .footer { display:flex; justify-content:space-between; align-items:flex-end; gap:16px; padding:8px 16px; background:#fafafa; }
+  .terms { font-size:10px; color:#666; line-height:1.5; }
+  .footer-brand { font-size:14px; font-weight:700; letter-spacing:2px; color:#222; text-align:right; }
+  .footer-thanks { font-size:11px; color:#888; text-align:right; }
+`;
+
 function generateInvoiceHTML(order: Order): string {
+  if (order.is_b2b) return generateB2bInvoiceHTML(order);
   const isCod = order.payment_method === 'cod';
   const codCharges = Number(order.cod_charges) || 0;
 
@@ -135,61 +188,7 @@ function generateInvoiceHTML(order: Order): string {
 <meta charset="utf-8">
 <title>Invoice - ${esc(order.order_number)}</title>
 <style>
-  * { margin:0; padding:0; box-sizing:border-box; }
-  body { font-family: 'Segoe UI', Tahoma, sans-serif; color:#222; }
-  @page { size:A4; margin:12mm 15mm; }
-  @media print {
-    body { padding:0; }
-    .no-print { display:none !important; }
-    * { -webkit-print-color-adjust:exact !important; print-color-adjust:exact !important; color-adjust:exact !important; }
-    .logo-footer { display:flex !important; background:#000 !important; }
-    .logo-footer img { display:inline-block !important; visibility:visible !important; }
-  }
-  .invoice { max-width:720px; margin:0 auto; border:2px solid #222; }
-  .section { padding:14px 20px; border-bottom:2px solid #222; }
-  .section:last-child { border-bottom:none; }
-
-  .title-bar { background:#222; color:#fff; text-align:center; padding:10px 20px; font-size:18px; font-weight:700; letter-spacing:3px; }
-
-  .store-info { font-size:13px; line-height:1.6; }
-  .store-name { font-size:16px; font-weight:700; margin-bottom:2px; }
-
-  .meta-grid { display:flex; flex-wrap:wrap; gap:4px 24px; font-size:13px; line-height:1.6; }
-  .meta-grid b { font-weight:600; }
-
-  .bill-to-label { font-size:11px; font-weight:700; letter-spacing:1.5px; color:#666; margin-bottom:6px; }
-  .bill-to { font-size:13px; line-height:1.6; }
-  .bill-to .name { font-size:14px; font-weight:700; }
-
-  .items-label { font-size:11px; font-weight:700; letter-spacing:1.5px; color:#666; margin-bottom:8px; }
-  table { width:100%; border-collapse:collapse; font-size:13px; }
-  thead tr { background:#f5f5f5; }
-  th { padding:8px 10px; text-align:left; font-weight:700; font-size:11px; text-transform:uppercase; letter-spacing:0.5px; border-bottom:2px solid #222; }
-  th.r { text-align:right; }
-  th.c { text-align:center; }
-  .cell { padding:10px; border-bottom:1px solid #ddd; vertical-align:top; }
-  .cell-num { width:36px; text-align:center; }
-  .cell-product { }
-    .variant{font-size:10px;font-weight:700;color:#E8657B;}
-  .cell-center { text-align:center; width:50px; }
-  .cell-right { text-align:right; width:90px; }
-
-  .totals { display:flex; flex-direction:column; align-items:flex-end; gap:4px; font-size:13px; }
-  .totals .row { display:flex; gap:20px; min-width:240px; justify-content:space-between; }
-  .totals .row.grand { border-top:2px solid #222; padding-top:8px; margin-top:4px; font-size:16px; font-weight:700; }
-
-  .gst-table { margin-bottom:10px; }
-  .gst-table td { padding:6px 10px; border-bottom:1px solid #eee; }
-  .gst-table td.r, .gst-table th.r { text-align:right; }
-  .gst-table tr.total td { font-weight:700; border-top:2px solid #222; border-bottom:none; }
-  .gst-note { font-size:11px; color:#666; margin-top:2px; }
-
-  .terms { font-size:11px; color:#666; line-height:1.6; }
-  .terms-label { font-size:11px; font-weight:700; letter-spacing:1px; color:#666; margin-bottom:4px; }
-
-  .footer { text-align:center; padding:16px 20px; background:#fafafa; border-top:2px solid #222; }
-  .footer-brand { font-size:16px; font-weight:700; letter-spacing:2px; color:#222; }
-  .footer-thanks { font-size:12px; color:#888; margin-top:4px; }
+  ${INVOICE_CSS}
 </style>
 </head>
 <body>
@@ -209,29 +208,29 @@ function generateInvoiceHTML(order: Order): string {
     ${business.gstin ? `<div><b>GSTIN:</b> ${esc(business.gstin)}</div>` : ''}
   </div>
 
-  <!-- Invoice Meta -->
-  <div class="section meta-grid">
-    <div><b>Invoice No:</b> ${esc(order.order_number)}</div>
-    <div><b>Date:</b> ${fmt(order.created_at)}</div>
-    <div><b>Payment:</b> ${isCod ? 'COD' : 'PREPAID'}</div>
-    <div><b>Place of supply:</b> ${esc(order.customer_state || '')}</div>
-    ${order.article_number ? `<div><b>Article No:</b> ${esc(order.article_number)}</div>` : ''}
-  </div>
-
-  <!-- Bill To -->
-  <div class="section">
-    <div class="bill-to-label">BILL TO</div>
-    <div class="bill-to">
-      <div class="name">${esc(order.customer_name)}</div>
-      <div>${esc(order.customer_address)}</div>
-      <div>${esc(order.customer_city)}, ${esc(order.customer_state)}</div>
-      <div>Pin: ${esc(order.customer_pincode)} &nbsp;|&nbsp; Ph: ${esc(order.customer_phone)}</div>
+  <!-- Bill To + Invoice Meta -->
+  <div class="section two-col">
+    <div>
+      <div class="label">BILL TO</div>
+      <div class="bill-to">
+        <div class="name">${esc(order.customer_name)}</div>
+        <div>${esc(order.customer_address)}</div>
+        <div>${esc(order.customer_city)}, ${esc(order.customer_state)}</div>
+        <div>Pin: ${esc(order.customer_pincode)} &nbsp;|&nbsp; Ph: ${esc(order.customer_phone)}</div>
+      </div>
+    </div>
+    <div class="meta" style="flex:0 0 auto;">
+      <div><b>Invoice No:</b> ${esc(order.order_number)}</div>
+      <div><b>Date:</b> ${fmt(order.created_at)}</div>
+      <div><b>Payment:</b> ${isCod ? 'COD' : 'PREPAID'}</div>
+      <div><b>Place of supply:</b> ${esc(order.customer_state || '')}</div>
+      ${order.article_number ? `<div><b>Article No:</b> ${esc(order.article_number)}</div>` : ''}
     </div>
   </div>
 
   <!-- Items -->
   <div class="section">
-    <div class="items-label">ITEMS</div>
+    <div class="label">ITEMS</div>
     <table>
       <thead>
         <tr>
@@ -249,9 +248,22 @@ function generateInvoiceHTML(order: Order): string {
     </table>
   </div>
 
-  <!-- Totals -->
-  <div class="section">
-    <div class="totals">
+  <!-- GST summary + Totals -->
+  <div class="section two-col">
+    <div>
+      <div class="label">GST SUMMARY</div>
+      <table class="gst-table">
+        <tbody>
+          <tr><td>Price before GST</td><td class="r">${money(taxable)}</td></tr>
+          ${gstRows}
+          <tr class="total"><td>Total incl. ${gstLabel}</td><td class="r">${money(grandTotal)}</td></tr>
+        </tbody>
+      </table>
+      <div class="gst-note">${goodsNote}${codCharges > 0 ? ', including shipping and the COD fee' : ''}. ${intraState
+        ? 'Intra-state supply (Kerala): CGST + SGST.'
+        : `Inter-state supply to ${esc(order.customer_state || '')}: IGST.`}</div>
+    </div>
+    <div class="totals" style="flex:0 0 230px;">
       <div class="row"><span>Subtotal</span><span>${inr(order.subtotal)}</span></div>
       ${discount > 0 ? `<div class="row"><span>Discount${order.coupon_code ? ` (${esc(order.coupon_code)})` : ''}</span><span>&minus;${inr(discount)}</span></div>` : ''}
       <div class="row"><span>Shipping</span><span>${inr(order.shipping || 0)}</span></div>
@@ -259,50 +271,187 @@ function generateInvoiceHTML(order: Order): string {
       <div class="row grand"><span>GRAND TOTAL</span><span>${inr(order.total)}</span></div>
       ${advance > 0 ? `<div class="row"><span>Advance paid</span><span>&minus;${inr(advance)}</span></div>
       <div class="row grand"><span>BALANCE ON DELIVERY</span><span>${inr(grandTotal - advance)}</span></div>` : ''}
+      ${isCod ? `<div style="margin-top:4px;font-size:10px;color:#666;">COD Settlement: ${(order.settlement_status || 'pending').toUpperCase()}</div>` : ''}
     </div>
-    ${isCod ? `<div style="margin-top:8px;font-size:12px;color:#666;">COD Settlement: ${(order.settlement_status || 'pending').toUpperCase()}</div>` : ''}
   </div>
 
-  <!-- GST -->
-  <div class="section">
-    <div class="items-label">GST SUMMARY</div>
-    <table class="gst-table">
-      <thead><tr><th>Description</th><th class="r">Amount</th></tr></thead>
-      <tbody>
-        <tr><td>Price before GST</td><td class="r">${money(taxable)}</td></tr>
-        <tr><td>${gstLabel}</td><td class="r">${money(gst)}</td></tr>
-        <tr class="total"><td>Total price including GST</td><td class="r">${money(grandTotal)}</td></tr>
-      </tbody>
-    </table>
-    <table class="gst-table">
-      <thead><tr><th>GST component</th><th class="r">Amount</th></tr></thead>
-      <tbody>
-        ${gstRows}
-        <tr class="total"><td>Total ${gstLabel}</td><td class="r">${money(gst)}</td></tr>
-      </tbody>
-    </table>
-    <div class="gst-note">${goodsNote}${codCharges > 0 ? ', including shipping and the COD fee' : ''}. ${intraState
-      ? 'Intra-state supply (Kerala): CGST + SGST.'
-      : `Inter-state supply to ${esc(order.customer_state || '')}: IGST.`}</div>
-  </div>
-
-  <!-- Terms -->
-  <div class="section terms">
-    <div class="terms-label">Terms &amp; Conditions</div>
-    <div>&bull; Goods once sold will not be returned</div>
-    <div>&bull; Subject to Ernakulam jurisdiction</div>
-  </div>
-
-  <!-- Footer -->
-  <div class="footer">
-    <div class="footer-brand">${STORE.name}</div>
-    <div class="footer-thanks">Thank you for your purchase!</div>
+  <!-- Terms + Footer -->
+  <div class="section footer">
+    <div class="terms">
+      <div><b>Terms &amp; Conditions</b></div>
+      <div>&bull; Goods once sold will not be returned</div>
+      <div>&bull; Subject to Ernakulam jurisdiction</div>
+    </div>
+    <div>
+      <div class="footer-brand">${STORE.name}</div>
+      <div class="footer-thanks">Thank you for your purchase!</div>
+    </div>
   </div>
 </div>
 
 <div class="no-print" style="text-align:center;margin-top:24px;display:flex;gap:12px;justify-content:center;">
   <button onclick="window.print()" style="padding:10px 24px;background:#222;color:#fff;border:none;border-radius:6px;font-size:14px;cursor:pointer;">Print Invoice</button>
   <button onclick="(async()=>{try{await navigator.share({title:'Invoice ${esc(order.order_number)}',text:'Invoice from KHADI VASTHRA',url:window.location.href});}catch(e){navigator.clipboard?.writeText(window.location.href).then(()=>alert('Link copied!'));}})();" style="padding:10px 24px;background:#4b5563;color:#fff;border:none;border-radius:6px;font-size:14px;cursor:pointer;">Share Invoice</button>
+</div>
+</body>
+</html>`;
+}
+
+// ─── B2B TAX INVOICE (A4) ───────────────────────────────────────────
+// Rates are before GST, GST is added on top, and the courier charge is
+// billed separately after the invoice total.
+const B2B_CSS = `
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { font-family: Helvetica, Arial, sans-serif; color:#111; }
+  @page { size:A4; margin:10mm 12mm; }
+  @media print {
+    .no-print { display:none !important; }
+    * { -webkit-print-color-adjust:exact !important; print-color-adjust:exact !important; }
+  }
+  .b2b { max-width:720px; margin:0 auto; break-inside:avoid; page-break-inside:avoid; }
+  .b2b .bar { background:#222; color:#fff; font-weight:700; }
+  .b2b .title { text-align:center; font-size:18px; padding:12px; margin-bottom:8px; }
+  .b2b .box { border:1px solid #222; margin-bottom:10px; }
+  .b2b .seller { display:flex; justify-content:space-between; padding:12px 14px; font-size:12px; line-height:1.5; }
+  .b2b .seller .name { font-size:14px; font-weight:700; margin-bottom:2px; }
+  .b2b .metarow { display:flex; font-size:11px; }
+  .b2b .metarow > div { padding:9px 10px; border-right:1px solid #222; flex:1; }
+  .b2b .metarow > div:last-child { border-right:none; }
+  .b2b .metarow b { font-size:12px; }
+  .b2b .head { padding:7px 12px; font-size:13px; }
+  .b2b .buyer { padding:8px 14px; font-size:12px; line-height:1.45; }
+  .b2b .buyer .name { font-size:14px; font-weight:700; }
+  .b2b table { width:100%; border-collapse:collapse; font-size:11px; }
+  .b2b .items th { background:#eee; font-weight:700; padding:8px 6px; border:1px solid #222; text-align:center; }
+  .b2b .items th.l { text-align:left; }
+  .b2b .items td { padding:8px 6px; border:1px solid #222; text-align:center; font-weight:600; height:30px; }
+  .b2b .items td.l { text-align:left; }
+  .b2b .items td.r { text-align:right; }
+  .b2b .count { display:flex; justify-content:space-between; background:#eee; padding:7px 12px; font-size:11px; font-weight:700; }
+  .b2b .tax { display:flex; gap:0; margin-bottom:10px; }
+  .b2b .tax > table { border:1px solid #222; }
+  .b2b .tax td, .b2b .tax th { border:1px solid #222; padding:6px 8px; text-align:left; font-weight:400; }
+  .b2b .tax .sum td:last-child { text-align:right; font-weight:700; font-size:13px; }
+  .b2b .tax .strong td { font-weight:700; background:#eee; }
+  .b2b .tax .pay td { background:#222; color:#fff; font-weight:700; }
+  .b2b .foot { display:flex; border:1px solid #222; font-size:11px; line-height:1.5; }
+  .b2b .foot > div { padding:10px 14px; }
+  .b2b .foot .bank { flex:1.6; border-right:1px solid #222; white-space:pre-line; }
+  .b2b .foot .sign { flex:1; text-align:center; font-weight:700; display:flex; flex-direction:column; justify-content:space-between; min-height:90px; }
+  .b2b .foot .sign .auth { font-weight:400; font-size:10px; color:#555; }
+`;
+
+function generateB2bInvoiceHTML(order: Order): string {
+  const r2 = (n: number) => Math.round(n * 100) / 100;
+  const amt = (n: number) => '₹' + r2(n).toLocaleString('en-IN', { maximumFractionDigits: 2 });
+  const lines = order.items.map((item) => ({
+    amount: Number(item.subtotal) || 0,
+    gstPercent: item.gst_rate != null ? Number(item.gst_rate) : B2B_DEFAULT_GST_PERCENT,
+  }));
+  const rows = b2bGstByRate(lines);
+  const taxable = r2(rows.reduce((sum, r) => sum + r.taxable, 0));
+  const gst = r2(rows.reduce((sum, r) => sum + r.gst, 0));
+  const invoiceTotal = r2(taxable + gst);
+  const courier = Number(order.shipping) || 0;
+  const payable = Number(order.total) || r2(invoiceTotal + courier);
+  const intraState = (order.customer_state || '').trim().toLowerCase() === SELLER_STATE;
+  const totalQty = order.items.reduce((sum, item) => sum + (Number(item.quantity) || 0), 0);
+  const d = new Date(order.created_at);
+  const date = `${String(d.getDate()).padStart(2, '0')}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getFullYear()).slice(2)}`;
+  const hsn = (item: Order['items'][number]) => item.hsn_code || (item.product_id ? hsnFor(item.product_id) : business.defaultHsn);
+  const pad = Math.max(0, 5 - order.items.length);
+
+  const itemRows = order.items.map((item, i) => `
+      <tr>
+        <td>${i + 1}</td>
+        <td class="l">${esc(item.product_name)}${variantLabel(item) ? ` <span style="font-weight:400">(${esc(variantLabel(item))})</span>` : ''}</td>
+        <td>${esc(hsn(item))}</td>
+        <td>${item.quantity}</td>
+        <td>${amt(Number(item.price) || 0)}</td>
+        <td>${amt(Number(item.subtotal) || 0)}</td>
+      </tr>`).join('') + Array.from({ length: pad }, () => '<tr><td></td><td></td><td></td><td></td><td></td><td></td></tr>').join('');
+
+  const gstSplitRows = intraState
+    ? `<tr class="sum"><td>CGST</td><td>${amt(gst / 2)}</td></tr><tr class="sum"><td>SGST</td><td>${amt(gst - r2(gst / 2))}</td></tr>`
+    : `<tr class="sum"><td>IGST</td><td>${amt(gst)}</td></tr>`;
+
+  const rateRows = rows.map((r) => `
+          <tr><td><b>${r.gstPercent}%</b></td><td><b>${r.taxable.toLocaleString('en-IN')}</b></td><td><b>${r.gst.toLocaleString('en-IN')}</b></td></tr>`).join('');
+
+  const bank = business.bankDetails;
+  const sellerName = business.legalName || 'Khadivasthra';
+
+  return `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Invoice - ${esc(order.order_number)}</title>
+<style>${B2B_CSS}</style>
+</head>
+<body>
+<div class="b2b">
+  <div class="bar title">TAX INVOICE</div>
+
+  <div class="box seller">
+    <div>
+      <div class="name">${STORE.name}</div>
+      ${business.address
+        ? `<div style="white-space:pre-line">${esc(business.address)}</div><div>Ph: ${STORE.phone}</div>`
+        : `<div>${STORE.address1}</div><div>${STORE.address2}</div><div>Pin: ${STORE.pincode} &nbsp;|&nbsp; Ph: ${STORE.phone}</div>`}
+    </div>
+    ${business.gstin ? `<div style="font-size:13px;"><b>GSTIN:</b> ${esc(business.gstin)}</div>` : ''}
+  </div>
+
+  <div class="box metarow">
+    <div>Invoice No: <b>${esc(order.order_number)}</b></div>
+    <div>Date: <b>${date}</b></div>
+    <div>Payment: <b>${order.payment_method === 'cod' ? 'COD' : 'PREPAID'}</b></div>
+    <div>Place of supply: <b>${esc((order.customer_state || '').toUpperCase())}</b></div>
+  </div>
+
+  <div class="box">
+    <div class="bar head">BILL TO</div>
+    <div class="buyer">
+      <div class="name">${esc(order.customer_name)}</div>
+      <div>${esc(order.customer_address)}</div>
+      <div>${esc(order.customer_city)}, ${esc(order.customer_state)}</div>
+      <div>Pin: ${esc(order.customer_pincode)} &nbsp;|&nbsp; Ph: ${esc(order.customer_phone)}${order.buyer_gstin ? ` &nbsp;|&nbsp; <b>GSTIN: ${esc(order.buyer_gstin)}</b>` : ''}</div>
+    </div>
+  </div>
+
+  <div class="box" style="border-bottom:none;">
+    <div class="bar head">ITEMS</div>
+    <table class="items">
+      <thead><tr><th style="width:36px">#</th><th class="l">PRODUCT</th><th style="width:90px">HSN CODE</th><th style="width:60px">QTY</th><th style="width:80px">RATE</th><th style="width:95px">AMOUNT</th></tr></thead>
+      <tbody>${itemRows}</tbody>
+    </table>
+    <div class="count"><span>Total Products: ${order.items.length}</span><span>Total Quantity: ${totalQty}</span></div>
+  </div>
+
+  <div class="tax">
+    <table style="flex:1;">
+      <tr><th colspan="3" style="background:#eee;font-weight:700;">GST TAX SUMMARY</th></tr>
+      <tr><td>GST %</td><td>Taxable Value (₹)</td><td>GST (₹)</td></tr>${rateRows}
+      <tr><td>Total (₹)</td><td colspan="2" style="text-align:center;"><b>${amt(invoiceTotal)}</b></td></tr>
+    </table>
+    <table style="flex:1;border-left:none;">
+      <tr class="sum"><td>Taxable Amount</td><td>${amt(taxable)}</td></tr>
+      ${gstSplitRows}
+      <tr class="sum strong"><td>Invoice Total</td><td>${amt(invoiceTotal)}</td></tr>
+      <tr class="sum"><td>Courier Charge (Separate)</td><td>${amt(courier)}</td></tr>
+      <tr class="sum pay"><td>Total Payable</td><td>${amt(payable)}</td></tr>
+    </table>
+  </div>
+
+  <div class="foot">
+    <div class="bank"><b>Bank Details:</b>
+${esc(bank)}</div>
+    <div class="sign"><div>For ${esc(sellerName)}</div><div class="auth">Authorised Signatory</div></div>
+  </div>
+</div>
+
+<div class="no-print" style="text-align:center;margin-top:24px;">
+  <button onclick="window.print()" style="padding:10px 24px;background:#222;color:#fff;border:none;border-radius:6px;font-size:14px;cursor:pointer;">Print Invoice</button>
 </div>
 </body>
 </html>`;
@@ -452,7 +601,7 @@ function generateBulkHTML(orders: Order[], type: 'invoice' | 'sticker'): string 
   });
 
   const pageSize = type === 'invoice'
-    ? '@page { size:A4; margin:12mm 15mm; }'
+    ? '@page { size:A4; margin:10mm 12mm; }'
     : '@page { size:3.93in 5.9in; margin:3mm; }';
 
   return `<!DOCTYPE html>
@@ -475,35 +624,7 @@ function generateBulkHTML(orders: Order[], type: 'invoice' | 'sticker'): string 
   }
   ${pageSize}
 
-  /* Invoice styles (duplicated for bulk context) */
-  .invoice { max-width:720px; margin:0 auto; border:2px solid #222; }
-  .section { padding:14px 20px; border-bottom:2px solid #222; }
-  .section:last-child { border-bottom:none; }
-  .title-bar { background:#222; color:#fff; text-align:center; padding:10px 20px; font-size:18px; font-weight:700; letter-spacing:3px; }
-  .store-info { font-size:13px; line-height:1.6; }
-  .store-name { font-size:16px; font-weight:700; margin-bottom:2px; }
-  .meta-grid { display:flex; flex-wrap:wrap; gap:4px 24px; font-size:13px; line-height:1.6; }
-  .meta-grid b { font-weight:600; }
-  .bill-to-label { font-size:11px; font-weight:700; letter-spacing:1.5px; color:#666; margin-bottom:6px; }
-  .bill-to { font-size:13px; line-height:1.6; }
-  .bill-to .name { font-size:14px; font-weight:700; }
-  .items-label { font-size:11px; font-weight:700; letter-spacing:1.5px; color:#666; margin-bottom:8px; }
-  table { width:100%; border-collapse:collapse; font-size:13px; }
-  thead tr { background:#f5f5f5; }
-  th { padding:8px 10px; text-align:left; font-weight:700; font-size:11px; text-transform:uppercase; letter-spacing:0.5px; border-bottom:2px solid #222; }
-  th.r { text-align:right; } th.c { text-align:center; }
-  .cell { padding:10px; border-bottom:1px solid #ddd; vertical-align:top; }
-  .cell-num { width:36px; text-align:center; }
-  .cell-center { text-align:center; width:50px; }
-  .cell-right { text-align:right; width:90px; }
-  .totals { display:flex; flex-direction:column; align-items:flex-end; gap:4px; font-size:13px; }
-  .totals .row { display:flex; gap:20px; min-width:240px; justify-content:space-between; }
-  .totals .row.grand { border-top:2px solid #222; padding-top:8px; margin-top:4px; font-size:16px; font-weight:700; }
-  .terms { font-size:11px; color:#666; line-height:1.6; }
-  .terms-label { font-size:11px; font-weight:700; letter-spacing:1px; color:#666; margin-bottom:4px; }
-  .footer { text-align:center; padding:16px 20px; background:#fafafa; border-top:2px solid #222; }
-  .footer-brand { font-size:16px; font-weight:700; letter-spacing:2px; color:#222; }
-  .footer-thanks { font-size:12px; color:#888; margin-top:4px; }
+  ${type === 'invoice' ? INVOICE_CSS + B2B_CSS : ''}
 
   /* Sticker styles (duplicated for bulk context) */
   .sticker { width:3.87in; margin:0 auto; border:2px solid #000; font-size:12px; }
